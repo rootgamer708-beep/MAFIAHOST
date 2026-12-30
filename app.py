@@ -332,6 +332,7 @@ if not one('SELECT value FROM settings WHERE key="unseeded"'):
     for p in (('Trial', 3, 39), ('Basic', 10, 89), ('Elite', 30, 159)):
         q('DELETE FROM plans WHERE name=? AND days=? AND price=?', p)
     q('INSERT INTO settings VALUES("unseeded","1")')
+
 # Slot packs: (slots, days, price). Admin panel se edit / remove ho sakte hain
 if not one('SELECT value FROM settings WHERE key="slotpacks"'):
     for n, d, price in ((1, 10, 49), (2, 20, 89), (3, 30, 129)):
@@ -666,7 +667,8 @@ async def coupon_apply(m: types.Message, state: FSMContext):
     c = one('SELECT * FROM coupons WHERE code=? AND expiry>?', (code, datetime.now().isoformat()))
     if not c:
         return await say(m, "❌ Invalid or expired coupon. Try again:", KB([B("❌ Cancel", "profile")]))
-    await state.clear()    q('INSERT OR REPLACE INTO user_coupon VALUES(?,?)', (m.from_user.id, code))
+    await state.clear()
+    q('INSERT OR REPLACE INTO user_coupon VALUES(?,?)', (m.from_user.id, code))
     await say(m, f"✅ <b>{c['percent']}% discount applied!</b>\n\n" + profile_text(m.from_user), PROFILE_KB)
 
 @dp.callback_query(F.data == "support")
@@ -1000,340 +1002,342 @@ async def verify(c, state: FSMContext):
     if not x:
         return await c.answer("This plan is no longer available.", show_alert=True)
     await state.set_state(S.proof)
-    # QR par jo amount dikha tha wahi save hota haiimport asyncio
-import os
-import sys
-import logging
-import subprocess
-import re
-import importlib.util
-import psutil
-import sqlite3
-import hashlib
-import json
-import zipfile
-import shutil
-import tempfile
-import html as html_lib
-from datetime import datetime, timedelta
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, InputMediaPhoto, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiohttp import web
-import aiohttp
-from pathlib import Path
-from dotenv import load_dotenv
+    # QR par jo amount dikha tha wahi save hota hai
+    await state.update_data(plan=x['id'], amount=price_for(c.from_user.id, x['price']))
+    await say(c, "📸 Please send your payment screenshot.", KB([B("❌ Cancel", "cancel")]))
 
-load_dotenv()
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-TOKEN = os.getenv('BOT_TOKEN')
-OWNER_ID_STR = os.getenv('OWNER_ID')
-ADMIN_ID_STR = os.getenv('ADMIN_ID')
-YOUR_USERNAME = os.getenv('YOUR_USERNAME')
-UPDATE_CHANNEL = os.getenv('UPDATE_CHANNEL')
-
-if not TOKEN:
-    logger.error("BOT_TOKEN not found in environment variables!")
-    raise ValueError("BOT_TOKEN is required. Please set it in .env file or environment variables.")
-
-if not OWNER_ID_STR or not ADMIN_ID_STR:
-    logger.error("OWNER_ID or ADMIN_ID not found in environment variables!")
-    raise ValueError("OWNER_ID and ADMIN_ID are required. Please set them in .env file.")
-
-try:
-    OWNER_ID = int(OWNER_ID_STR)
-    ADMIN_ID = int(ADMIN_ID_STR)
-except ValueError:
-    logger.error("OWNER_ID or ADMIN_ID must be valid integers!")
-    raise
-
-# ▼▼ PUT YOUR LINKS HERE ▼▼
-UPDATE_CHANNEL = 'https://t.me/geniushackertools'   # Updates button link
-YOUR_USERNAME = '@Hackerwibes9'   # default support username (or set in /admin)
-YOUTUBE_CHANNEL = 'https://youtube.com/@geniushacker29'
-CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
-
-BASE_DIR = Path(__file__).parent.absolute()
-UPLOAD_BOTS_DIR = BASE_DIR / 'upload_bots'
-IROTECH_DIR = BASE_DIR / 'inf'
-DATABASE_PATH = IROTECH_DIR / 'bot_data.db'
-
-FREE_USER_LIMIT = float('inf')
-SUBSCRIBED_USER_LIMIT = float('inf')
-ADMIN_LIMIT = 999
-OWNER_LIMIT = float('inf')
-
-UPLOAD_BOTS_DIR.mkdir(parents=True, exist_ok=True)
-IROTECH_DIR.mkdir(exist_ok=True)
-
-bot = Bot(token=TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
-BOT_START_TIME = datetime.now()
-
-bot_scripts = {}
-user_subscriptions = {}
-user_files = {}
-user_favorites = {}
-banned_users = set()
-active_users = set()
-admin_ids = {ADMIN_ID, OWNER_ID}
-bot_locked = False
-bot_stats = {'total_uploads': 0, 'total_downloads': 0, 'total_runs': 0}
-
-def migrate_db():
-    logger.info("Running database migrations...")
-    try:
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        
-        c.execute("PRAGMA table_info(user_files)")
-        columns = [row[1] for row in c.fetchall()]
-        if 'upload_date' not in columns:
-            logger.info("Adding upload_date column to user_files table...")
-            c.execute('ALTER TABLE user_files ADD COLUMN upload_date TEXT')
-            logger.info("upload_date column added successfully.")
-        
-        c.execute("PRAGMA table_info(active_users)")
-        columns = [row[1] for row in c.fetchall()]
-        if 'join_date' not in columns:
-            logger.info("Adding join_date column to active_users table...")
-            c.execute('ALTER TABLE active_users ADD COLUMN join_date TEXT')
-            logger.info("join_date column added successfully.")
-        if 'last_active' not in columns:
-            logger.info("Adding last_active column to active_users table...")
-            c.execute('ALTER TABLE active_users ADD COLUMN last_active TEXT')
-            logger.info("last_active column added successfully.")
-        
-        conn.commit()
-        conn.close()
-        logger.info("Database migrations completed successfully.")
-    except Exception as e:
-        logger.error(f"Database migration error: {e}", exc_info=True)
-
-def init_db():
-    logger.info(f"Initializing database at: {DATABASE_PATH}")
-    try:
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS subscriptions
-                     (user_id INTEGER PRIMARY KEY, expiry TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS user_files
-                     (user_id INTEGER, file_name TEXT, file_type TEXT, upload_date TEXT,
-                      PRIMARY KEY (user_id, file_name))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS active_users
-                     (user_id INTEGER PRIMARY KEY, join_date TEXT, last_active TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS admins
-                     (user_id INTEGER PRIMARY KEY)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS banned_users
-                     (user_id INTEGER PRIMARY KEY, banned_date TEXT, reason TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS favorites
-                     (user_id INTEGER, file_name TEXT, PRIMARY KEY (user_id, file_name))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS bot_stats
-                     (stat_name TEXT PRIMARY KEY, stat_value INTEGER)''')
-        
-        c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
-        if ADMIN_ID != OWNER_ID:
-            c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (ADMIN_ID,))
-        
-        for stat in ['total_uploads', 'total_downloads', 'total_runs']:
-            c.execute('INSERT OR IGNORE INTO bot_stats (stat_name, stat_value) VALUES (?, 0)', (stat,))
-        
-        conn.commit()
-        conn.close()
-        logger.info("Database initialized successfully.")
-    except Exception as e:
-        logger.error(f"Database initialization error: {e}", exc_info=True)
-
-def load_data():
-    logger.info("Loading data from database...")
-    try:
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        
-        c.execute('SELECT user_id, expiry FROM subscriptions')
-        for user_id, expiry in c.fetchall():
-            try:
-                user_subscriptions[user_id] = {'expiry': datetime.fromisoformat(expiry)}
-            except ValueError:
-                logger.warning(f"Invalid expiry date for user {user_id}")
-        
-        c.execute('SELECT user_id, file_name, file_type FROM user_files')
-        for user_id, file_name, file_type in c.fetchall():
-            if user_id not in user_files:
-                user_files[user_id] = []
-            user_files[user_id].append((file_name, file_type))
-        
-        c.execute('SELECT user_id FROM active_users')
-        active_users.update(user_id for (user_id,) in c.fetchall())
-        
-        c.execute('SELECT user_id FROM admins')
-        admin_ids.update(user_id for (user_id,) in c.fetchall())
-        
-        c.execute('SELECT user_id FROM banned_users')
-        banned_users.update(user_id for (user_id,) in c.fetchall())
-        
-        c.execute('SELECT user_id, file_name FROM favorites')
-        for user_id, file_name in c.fetchall():
-            if user_id not in user_favorites:
-                user_favorites[user_id] = []
-            user_favorites[user_id].append(file_name)
-        
-        c.execute('SELECT stat_name, stat_value FROM bot_stats')
-        for stat_name, stat_value in c.fetchall():
-            bot_stats[stat_name] = stat_value
-        
-        conn.close()
-        logger.info(f"Data loaded: {len(active_users)} users, {len(banned_users)} banned, {len(admin_ids)} admins.")
-    except Exception as e:
-        logger.error(f"Error loading data: {e}", exc_info=True)
-
-init_db()
-migrate_db()
-load_data()
-
-# ── AUTO DEPENDENCY INSTALLER ────────────────────────
-# Import name → actual pip package name (jab dono alag hote hain)
-IMPORT_TO_PIP = {
-    'telebot': 'pyTelegramBotAPI',
-    'telegram': 'python-telegram-bot',
-    'pyrogram': 'pyrogram',
-    'tgcrypto': 'TgCrypto',
-    'PIL': 'Pillow',
-    'cv2': 'opencv-python-headless',
-    'bs4': 'beautifulsoup4',
-    'yaml': 'PyYAML',
-    'dotenv': 'python-dotenv',
-    'Crypto': 'pycryptodome',
-    'Cryptodome': 'pycryptodomex',
-    'jwt': 'PyJWT',
-    'dateutil': 'python-dateutil',
-    'discord': 'discord.py',
-    'yt_dlp': 'yt-dlp',
-    'youtube_dl': 'youtube-dl',
-    'sklearn': 'scikit-learn',
-    'websocket': 'websocket-client',
-    'serial': 'pyserial',
-}
-
-# Python built-in modules — inhe kabhi install karne ki koshish nahi karni
-STDLIB_MODULES = set(sys.stdlib_module_names) if hasattr(sys, 'stdlib_module_names') else {
-    'os', 'sys', 'time', 'json', 're', 'math', 'random', 'datetime', 'collections',
-    'itertools', 'functools', 'subprocess', 'threading', 'asyncio', 'socket', 'io',
-    'sqlite3', 'hashlib', 'base64', 'logging', 'pathlib', 'shutil', 'zipfile',
-    'urllib', 'http', 'email', 'csv', 'string', 'copy', 'typing', 'traceback',
-    'signal', 'struct', 'queue', 'multiprocessing', 'abc', 'enum', 'uuid', 'glob'
-}
-
-def extract_imports(file_path):
-    """File ke andar se saare top-level 'import X' / 'from X import Y' nikalta hai"""
-    modules = set()
-    try:
-        content = Path(file_path).read_text(errors='ignore')
-        for match in re.finditer(r'^\s*(?:import|from)\s+([a-zA-Z0-9_\.]+)', content, re.MULTILINE):
-            top_module = match.group(1).split('.')[0]
-            modules.add(top_module)
-    except Exception as e:
-        logger.error(f"Import extraction error: {e}")
-    return modules
-
-def install_missing_dependencies(file_path, timeout=90):
-    """Script mein use ho rahi libraries check karke jo missing hain unhe pip se install karta hai.
-    Returns: (installed_list, failed_list)"""
-    modules = extract_imports(file_path)
-    installed, failed = [], []
-
-    for mod in modules:
-        if mod in STDLIB_MODULES or mod in ('__future__',):
-            continue
-        if importlib.util.find_spec(mod) is not None:
-            continue  # already installed
-
-        pip_name = IMPORT_TO_PIP.get(mod, mod)
+@dp.message(S.proof, F.photo)
+async def proof(m: types.Message, state: FSMContext):
+    data = await state.get_data()
+    x = one('SELECT * FROM plans WHERE id=?', (data['plan'],))
+    await state.clear()
+    if not x:
+        return await say(m, "❌ This plan is no longer available.", KB(BACK))
+    pid = q('INSERT INTO payments(user_id,plan_id,status,created,amount) VALUES(?,?,?,?,?)',
+            (m.from_user.id, x['id'], 'pending', datetime.now().isoformat(), data['amount']))
+    for a in admin_ids:
         try:
-            result = subprocess.run(
-                [sys.executable, '-m', 'pip', 'install', pip_name, '--break-system-packages', '--quiet'],
-                capture_output=True, text=True, timeout=timeout
-            )
-            if result.returncode == 0:
-                installed.append(pip_name)
-            else:
-                failed.append(pip_name)
+            await bot.send_photo(a, m.photo[-1].file_id, parse_mode="HTML",
+                caption=f"💰 <b>Payment #{pid}</b>\nUser: {E(m.from_user.full_name)} (<code>{m.from_user.id}</code>)\n"
+                        f"📱 {E(phone_of(m.from_user.id) or '-')}\nPlan: {E(x['name'])} | ₹{data['amount']} | {x['days']} days",
+                reply_markup=KB([B("✅ Approve", f"pok:{pid}"), B("❌ Reject", f"pno:{pid}")]))
         except Exception as e:
-            logger.error(f"pip install error for {pip_name}: {e}")
-            failed.append(pip_name)
+            logger.warning(f"Cannot reach admin {a}: {e}")
+    await say(m, "⏳ Screenshot sent to the admin. You will be notified after review.", KB(BACK))
 
-    return installed, failed
+async def add_addon(uid, count_, days):
+    expiry = datetime.now() + timedelta(days=days)
+    q('INSERT INTO addons(user_id,slots,expiry) VALUES(?,?,?)', (uid, count_, expiry.isoformat()))
+    await notify(uid, f"🎉 <b>+{count_} slot active!</b>\n📅 {days} days · till {expiry:%d-%m-%Y %H:%M}",
+                 KB([B("🤖 Create Bot", "build"), B("📁 My Bots", "mybots")]))
 
+async def activate(uid, name, days, slot_count, ram):
+    old = premium(uid)
+    base = datetime.fromisoformat(old['expiry']) if old else datetime.now()
+    expiry = base + timedelta(days=days)
+    q('INSERT OR REPLACE INTO premium VALUES(?,?,?,?,?,0)', (uid, name, expiry.isoformat(), slot_count, ram))
+    q('INSERT OR REPLACE INTO subscriptions VALUES(?,?)', (uid, expiry.isoformat()))
+    user_subscriptions[uid] = {'expiry': expiry}
+    rows = [[B(f"▶️ Start {label(b)}", f"run:{b['id']}")]
+            for b in q("SELECT * FROM bots WHERE user_id=? AND name IS NOT NULL", (uid,)) if not alive(b)]
+    await notify(uid, f"🎉 <b>Your {E(name)} plan is active!</b>\nValid until: {expiry:%d-%m-%Y %H:%M}\nSlots: {slot_count}",
+                 KB(*rows, [B("🤖 Create Bot", "build")]))
 
-# ── MENUS, BUILDS, PLANS, PAYMENTS, ADMIN ─────────────
-FREE_SLOTS = 1
-FREE_RAM_MB = 256
-E = html_lib.escape
-starting = set()
-FREE_RUN_MINUTES = 300  # free bot 5 ghante baad band (admin panel: 240-360)
-MAX_SLOTS = 10
-views = {}  # user ka current screen number (live logs ke liye)
+@dp.callback_query(F.data.regexp(r"^(pok|pno):\d+$"))
+async def pay_review(c):
+    if c.from_user.id not in admin_ids:
+        return await c.answer("Admins only.", show_alert=True)
+    act, pid = c.data.split(':')
+    r = one("SELECT * FROM payments WHERE id=? AND status='pending'", (int(pid),))
+    if not r:
+        return await c.answer("This payment was already handled.", show_alert=True)
+    x = one('SELECT * FROM plans WHERE id=?', (r['plan_id'],))
+    if act == 'pok' and not x:
+        return await c.answer("Plan was deleted. Use Gift Premium instead.", show_alert=True)
+    status = 'approved' if act == 'pok' else 'rejected'
+    q('UPDATE payments SET status=? WHERE id=?', (status, r['id']))
+    await c.answer(status.title())
+    await c.message.delete()
+    if act == 'pno':
+        await notify(r['user_id'], "❌ <b>Your payment was rejected.</b>\nPlease contact support if you have paid.",
+                     KB([B("📞 Support", "support")]))
+    elif x['type'] == 'slot':
+        await add_addon(r['user_id'], x['slots'], x['days'])
+    else:
+        await activate(r['user_id'], x['name'], x['days'], x['slots'], x['ram'])
 
-def q(sql, params=()):
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
+# ── ADMIN PANEL (only via /admin) ──
+ASK = {
+    'p_days': "➕ <b>New Plan (1/3)</b>\nDuration kitne din? Example: <code>30</code>",
+    'freetime': "Free bot kitne minute chale? (240 se 360)",
+    'update_url': "Updates button ka link bhejein (https://t.me/...)",
+    'logo': "Logo photo ke roop mein bhejein.",
+    'c_code': "🎟 <b>New Coupon (1/3)</b>\nCoupon ka naam? Example: <code>MAFIA20</code>",
+    'qr': "Send the QR code as a photo.",
+    'paytext': "Send the text to show below the QR code.",
+    'support': "Send the support username, e.g. <code>@yourname</code>",
+    'gift': "Send: <code>user_id days bots</code>\nExample: <code>123456789 30 2</code>",
+    'remove': "Send the user ID whose premium you want to remove.",
+    'ban': "Send the user ID to ban.",
+    'unban': "Send the user ID to unban.",
+    'cast': "Send the message to broadcast to all users.",
+}
+
+def auto_ram(bot_slots):
+    return 256 if bot_slots <= 1 else 512 if bot_slots <= 3 else 1024
+
+def count(sql, params=()):
+    return one(f'SELECT COUNT(*) n FROM {sql}', params)['n']
+
+def admin_text():
+    now = datetime.now()
+    today = now.strftime('%Y-%m-%d')
+    return ("👑 <b>ADMIN CONTROL CENTER</b> 👑\n━━━━━━━━━━━━━━━━━━\n\n"
+            f"<blockquote>👥 <b>USERS</b>\nTotal used the bot: <b>{count('active_users')}</b>\n"
+            f"New today: <b>{count('active_users WHERE join_date >= ?', (today,))}</b>\n"
+            f"Active in 24h: <b>{count('active_users WHERE last_active >= ?', ((now - timedelta(days=1)).isoformat(),))}</b>\n"
+            f"Banned: <b>{len(banned_users)}</b></blockquote>\n\n"
+            f"<blockquote>💎 <b>BUSINESS</b>\nPremium users: <b>{count('premium')}</b>\nPlans: <b>{count('plans')}</b>\n"
+            f"Pending payments: <b>{count('payments WHERE status=?', ('pending',))}</b></blockquote>\n\n"
+            f"<blockquote>🖥 <b>SERVER</b>\nBots: <b>{count('bots')}</b> | Running: <b>{len(_running_list())}</b>\n"
+            f"Coupons: <b>{count('coupons WHERE expiry>?', (now.isoformat(),))}</b> | Verified phones: <b>{count('phones')}</b>\n"
+            f"Status: <b>{'🔒 Locked' if bot_locked else '🟢 Online'}</b></blockquote>")
+
+def admin_kb():
+    return KB([B("🎟 Create Coupon", "a:c_code"), B("📋 Coupons", "a:coupons")],
+              [B("➕ Add Plan", "a:p_days"), B("📦 Plans & Slots", "a:plans")],
+              [B("🎁 Gift Premium", "a:gift"), B("🚫 Remove Premium", "a:remove")],
+              [B("🖼 Set Logo", "a:logo"), B("📢 Update Link", "a:update_url")],
+              [B("💳 Upload QR", "a:qr"), B("📝 Payment Text", "a:paytext")],
+              [B("👥 Users", "a:users"), B("📣 Broadcast", "a:cast")],
+              [B("🖥 Running Bots", "a:running"), B("💾 Backup", "a:backup")],
+              [B("🔨 Ban", "a:ban"), B("♻️ Unban", "a:unban")],
+              [B(f"⏰ Free: {free_minutes()} min", "a:freetime"), B("📞 Support", "a:support")],
+              [B("🔒 Bot: OFF" if bot_locked else "🔓 Bot: ON", "a:lock"), B("🔄 Refresh", "adm")], BACK)
+
+def plan_view(pid):
+    x = one('SELECT * FROM plans WHERE id=?', (pid,))
+    if not x:
+        return "Plan not found.", KB(ABACK)
+    text = f"📦 <b>{E(x['name'])}</b> ({x['type']})\n\nDuration: <b>{x['days']} days</b>\nPrice: <b>₹{x['price']}</b>\nBots: <b>{x['slots']}</b>"
+    return text, KB([B("📅 Edit Duration", f"ed:days:{pid}"), B("💵 Edit Price", f"ed:price:{pid}")],
+                    [B("🤖 Edit Bots", f"ed:slots:{pid}"), B("🗑️ Delete", f"delplan:{pid}")],
+                    [B("🔙 Back", "a:plans")])
+
+@dp.message(Command("admin"))
+async def cmd_admin(m: types.Message, state: FSMContext):
+    await state.clear()
+    if m.from_user.id in admin_ids:
+        await say(m, admin_text(), admin_kb())
+
+@dp.callback_query(F.data.regexp(r"^(adm$|a:|delplan:|delc:|plan:|ed:|halt:)"))
+async def admin_buttons(c, state: FSMContext):
+    global bot_locked
+    if c.from_user.id not in admin_ids:
+        return await c.answer("Admins only.", show_alert=True)
+    await state.clear()
+    act = c.data.split(':')[-1]
+    if c.data.startswith('plan:'):
+        return await say(c, *plan_view(int(act)))
+    if c.data.startswith('ed:'):
+        _, field, pid = c.data.split(':')
+        await state.set_state(S.admin)
+        await state.update_data(act='edit', field=field, pid=int(pid))
+        label = {'days': 'duration (days)', 'price': 'price (₹)', 'slots': 'bot count'}[field]
+        return await say(c, f"Naya {label} bhejein:", KB([B("🔙 Back", f"plan:{pid}")]))
+    if c.data.startswith('halt:'):
+        b = one('SELECT * FROM bots WHERE id=?', (int(act),))
+        if b:
+            _stop_script(key_of(b))
+        act = 'running'
+    if act == 'running':
+        rows = [[B(f"⏹️ {i['file_name']} ({i['script_owner_id']})", f"halt:{i['bot_id']}")]
+                for i in list(bot_scripts.values())[:30] if i['process'].poll() is None]
+        return await say(c, "Band karne ke liye tap karein:" if rows else "Koi bot running nahi.", KB(*rows, ABACK))
+    if c.data.startswith('delplan:'):
+        q('DELETE FROM plans WHERE id=?', (int(act),))
+        act = 'plans'
+    if c.data.startswith('delc:'):
+        code = c.data[5:]
+        q('DELETE FROM coupons WHERE code=?', (code,))
+        q('DELETE FROM user_coupon WHERE code=?', (code,))
+        act = 'coupons'
+    if act == 'coupons':
+        rows = [[B(f"🗑️ Delete {x['code']} · {x['percent']}% · till {x['expiry'][:10]}", f"delc:{x['code']}")]
+                for x in q('SELECT * FROM coupons ORDER BY expiry DESC')]
+        return await say(c, "📋 <b>COUPONS</b>" + ("" if rows else "\nKoi coupon nahi."), KB(*rows, ABACK))
+    if act == 'plans':
+        rows = []
+        for x in q('SELECT * FROM plans ORDER BY type, price'):
+            rows.append([B(f"📦 {x['name']} · {x['days']}d · ₹{x['price']}", f"plan:{x['id']}"),
+                         B("🗑️ Remove", f"delplan:{x['id']}")])
+        return await say(c, "📦 <b>PLANS &amp; SLOT PACKS</b>\nEdit ya Remove:" if rows else "No plans yet.", KB(*rows, ABACK))
+    if act == 'users':
+        rows = q('SELECT a.user_id, n.name FROM active_users a LEFT JOIN names n ON n.user_id=a.user_id '
+                 'ORDER BY a.last_active DESC LIMIT 30')
+        lines = "\n".join(f"{'💎' if premium(r['user_id']) else '👤'} {E(r['name'] or 'User')} - <code>{r['user_id']}</code>" for r in rows)
+        return await say(c, f"👥 <b>Total users: {count('active_users')}</b>\nLast 30 active:\n\n{lines}", KB(ABACK))
+    if act in ASK:
+        await state.set_state(S.admin)
+        await state.update_data(act=act)
+        return await say(c, ASK[act], KB(ABACK))
+    if act == 'lock':
+        bot_locked = not bot_locked
+    if act == 'backup':
+        await use_tapped(c)
+        await c.answer("Preparing backup...")
+        tmp = Path(tempfile.mkdtemp())
+        src, dst = sqlite3.connect(DATABASE_PATH), sqlite3.connect(tmp / 'data.db')
+        src.backup(dst); src.close(); dst.close()
+        files = [(tmp / 'data.db', 'data.db'), (Path(__file__), 'app.py')]
+        for b in q('SELECT * FROM bots'):
+            files += [(f, f"bots/{b['user_id']}/{b['id']}/{n}") for f, n in bot_files(b)]
+        ok = await send_backup(c.from_user.id, files)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return await show(c.from_user.id, admin_text() + ("" if ok else "\n\n❌ Backup is larger than 50 MB."), admin_kb(), fresh=True)
+    await say(c, admin_text(), admin_kb())
+
+@dp.message(S.admin)
+async def admin_input(m: types.Message, state: FSMContext):
+    if m.from_user.id not in admin_ids:
+        return
+    data = await state.get_data()
+    act, text = data['act'], (m.text or '').strip()
     try:
-        cur = conn.execute(sql, params)
-        rows = cur.fetchall()
-        conn.commit()
-        return rows if sql.lstrip().upper().startswith('SELECT') else cur.lastrowid
-    finally:
-        conn.close()
+        if act == 'edit':
+            n, field, pid = int(text), data['field'], data['pid']
+            assert field in ('days', 'price', 'slots') and 0 < n <= 100000
+            q(f'UPDATE plans SET {field}=? WHERE id=?', (n, pid))
+            x = one('SELECT * FROM plans WHERE id=?', (pid,))
+            pname = f"+{x['slots']} Slot" if x['type'] == 'slot' else f"{x['days']} Days Plan"
+            q('UPDATE plans SET name=?, ram=? WHERE id=?', (pname, auto_ram(x['slots']), pid))
+            await state.clear()
+            return await say(m, *plan_view(pid))
+        if act == 'freetime':
+            assert 240 <= int(text) <= 360
+            set_setting('free_run', str(int(text)))
+        elif act in ('p_days', 'p_price', 'p_slots'):
+            n = int(text)
+            assert 0 < n <= 100000
+            if act == 'p_days':
+                await state.update_data(days=n, act='p_price')
+                return await say(m, "➕ <b>New Plan (2/3)</b>\nPrice in ₹? Example: <code>99</code>", KB(ABACK))
+            if act == 'p_price':
+                await state.update_data(price=n, act='p_slots')
+                return await say(m, "➕ <b>New Plan (3/3)</b>\nHow many bots can the buyer host? Example: <code>2</code>", KB(ABACK))
+            q('INSERT INTO plans(name,days,price,ram,slots) VALUES(?,?,?,?,?)',
+              (f"{data['days']} Days Plan", data['days'], data['price'], auto_ram(n), n))
+        elif act in ('qr', 'logo'):
+            set_setting(act, m.photo[-1].file_id)
+        elif act == 'update_url':
+            assert re.fullmatch(r'https://\S+', text)
+            set_setting(act, text)
+        elif act == 'c_code':
+            code = text.upper()
+            assert re.fullmatch(r'[A-Z0-9_-]{3,20}', code)
+            await state.update_data(code=code, act='c_pct')
+            return await say(m, "🎟 <b>(2/3)</b> Kitne % discount? (1-99)", KB(ABACK))
+        elif act == 'c_pct':
+            n = int(text.rstrip('%'))
+            assert 1 <= n <= 99
+            await state.update_data(pct=n, act='c_days')
+            return await say(m, "🎟 <b>(3/3)</b> Kitne din active rahega?", KB(ABACK))
+        elif act == 'c_days':
+            n = int(text)
+            assert 1 <= n <= 3650
+            q('INSERT OR REPLACE INTO coupons VALUES(?,?,?)',
+              (data['code'], data['pct'], (datetime.now() + timedelta(days=n)).isoformat()))
+        elif act == 'gift':
+            uid, days, sl = map(int, text.split())
+            assert min(uid, days, sl) > 0
+            await activate(uid, 'Gift', days, sl, auto_ram(sl))
+        elif act == 'remove':
+            assert premium(int(text))
+            await expire(int(text), "🚫 Your premium plan was removed by the admin.")
+        elif act == 'ban':
+            uid = int(text)
+            assert uid not in admin_ids
+            banned_users.add(uid)
+            q('INSERT OR REPLACE INTO banned_users VALUES(?,?,?)', (uid, datetime.now().isoformat(), 'Banned'))
+            for b in q('SELECT * FROM bots WHERE user_id=?', (uid,)):
+                _stop_script(key_of(b))
+        elif act == 'unban':
+            banned_users.discard(int(text))
+            q('DELETE FROM banned_users WHERE user_id=?', (int(text),))
+        elif act == 'cast':
+            assert text
+            for uid in list(active_users):
+                await notify(uid, f"📢 {E(text)}")
+                await asyncio.sleep(0.1)
+        else:
+            assert text
+            if act == 'support':
+                text = '@' + text.lstrip('@')
+            set_setting('pay_text' if act == 'paytext' else act, text)
+    except Exception:
+        return await say(m, "❌ Invalid input. Please try again.", KB(ABACK))
+    await state.clear()
+    await say(m, "✅ <b>Saved.</b>\n\n" + admin_text(), admin_kb())
 
-def one(sql, params=()):
-    r = q(sql, params)
-    return r[0] if r else None
+@dp.message(Command("addadmin", "removeadmin"))
+async def manage_admins(m: types.Message):
+    parts = (m.text or '').split()
+    if m.from_user.id != OWNER_ID or len(parts) != 2 or not parts[1].isdigit():
+        return
+    uid = int(parts[1])
+    if parts[0].startswith('/add'):
+        admin_ids.add(uid); q('INSERT OR IGNORE INTO admins VALUES(?)', (uid,))
+    elif uid != OWNER_ID:
+        admin_ids.discard(uid); q('DELETE FROM admins WHERE user_id=?', (uid,))
+    await say(m, "✅ Done.", KB(BACK))
 
-for _s in (
-    'CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, days INTEGER, price INTEGER, ram INTEGER, slots INTEGER)',
-    'CREATE TABLE IF NOT EXISTS premium(user_id INTEGER PRIMARY KEY, plan TEXT, expiry TEXT, slots INTEGER, ram INTEGER, warned INTEGER DEFAULT 0)',
-    'CREATE TABLE IF NOT EXISTS bots(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, path TEXT, kind TEXT, status TEXT, running INTEGER DEFAULT 0)',
-    'CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, plan_id INTEGER, status TEXT, created TEXT)',
-    'CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)',
-):
-    q(_s)
+# ── EXPIRY, AUTO-RESTART, RAM LIMIT ──
+async def expire(uid, text):
+    q('DELETE FROM premium WHERE user_id=?', (uid,))
+    q('DELETE FROM subscriptions WHERE user_id=?', (uid,))
+    user_subscriptions.pop(uid, None)
+    trim_bots(uid)
+    await notify(uid, text, KB([B("💰 Premium", "premium")]))
 
-if 'started' not in [r[1] for r in sqlite3.connect(DATABASE_PATH).execute('PRAGMA table_info(bots)')]:
-    q('ALTER TABLE bots ADD COLUMN started TEXT')
+def trim_bots(uid):
+    """Slot/plan khatam: sab bots band, user dobara Start kare"""
+    for b in q('SELECT * FROM bots WHERE user_id=?', (uid,)):
+        _stop_script(key_of(b))
 
-q('CREATE TABLE IF NOT EXISTS names(user_id INTEGER PRIMARY KEY, name TEXT)')
+async def check_plans():
+    now = datetime.now().isoformat()
+    for a in q('SELECT * FROM addons WHERE expiry<=?', (now,)):
+        q('DELETE FROM addons WHERE id=?', (a['id'],))
+        running = [b for b in q('SELECT * FROM bots WHERE user_id=?', (a['user_id'],)) if alive(b)]
+        for b in running[slots(a['user_id']):]:
+            _stop_script(key_of(b))
+        await notify(a['user_id'], f"⌛ <b>+{a['slots']} slot expired.</b>\nExtra bots band ho gaye.",
+                     KB([B("➕ Add Slot", "addslot"), B("📁 My Bots", "mybots")]))
+    for p in q('SELECT * FROM premium'):
+        left = datetime.fromisoformat(p['expiry']) - datetime.now()
+        if left <= timedelta(0):
+            await expire(p['user_id'], "⌛ <b>Your plan has expired.</b>\nYour bots have been stopped. Buy a new plan, then tap Start.")
+        elif left <= timedelta(days=1) and not p['warned']:
+            q('UPDATE premium SET warned=1 WHERE user_id=?', (p['user_id'],))
+            await notify(p['user_id'], f"⚠️ <b>Your plan expires soon</b> ({datetime.fromisoformat(p['expiry']):%d-%m-%Y %H:%M}).\nPlease buy a new plan.",
+                         KB([B("💰 Premium", "premium")]))
 
-def add_column(table, col, spec):
-    conn = sqlite3.connect(DATABASE_PATH)
-    if col not in [r[1] for r in conn.execute(f'PRAGMA table_info({table})')]:
-        conn.execute(f'ALTER TABLE {table} ADD COLUMN {col} {spec}')
-        conn.commit()
-    conn.close()
-
-add_column('bots', 'title', 'TEXT')
-add_column('bots', 'username', 'TEXT')
-add_column('bots', 'created', 'TEXT')
-add_column('bots', 'restarts', 'INTEGER DEFAULT 0')
-add_column('bots', 'crashes', 'INTEGER DEFAULT 0')
-add_column('plans', 'type', "TEXT DEFAULT 'plan'")
-add_column('payments', 'amount', 'INTEGER')
-q('CREATE TABLE IF NOT EXISTS phones(user_id INTEGER PRIMARY KEY, phone TEXT, verified TEXT)')
-q('CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, percent INTEGER, expiry TEXT)')
-q('CREATE TABLE IF NOT EXISTS user_coupon(user_id INTEGER PRIMARY KEY, code TEXT)')
-q('CREATE TABLE IF NOT EXISTS addons(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, slots INTEGER, expiry TEXT)')
-# Approval system hata diya: purane pending bots bhi approved
-q("UPDATE bots SET status='approved' WHERE status='pending'")
-if not one('SELECT value FROM settings WHERE key="unseeded"'):
-    for p in (('Trial', 3, 39), ('Basic', 10, 89), ('Elite', 30, 159)):
-        q('DELETE FROM plans WHERE name=? AND days=? AND price=?', p)
-    q('INSERT INTO settings VALUES("unseeded","1")')
+async def watch_bots():
+    for key, info in list(bot_scripts.items()):
+        uid, proc = info['script_owner_id'], info['process']
+        b = one('SELECT * FROM bots WHERE id=?', (info['bot_id'],))
+        if not unlimited(uid) and datetime.now() - info['start_time'] >= timedelta(minutes=free_minutes()):
+            _stop_script(key)
+            await notify(uid, f"⏰ <b>{E(info['file_name'])}</b> band ho gaya hai.\nDobara on karne ke liye My Bots mein jaakar Start dabayein.",
+                         KB([B("📁 My Bots", "mybots")]))
+            continue
+        if proc.poll() is None:
+            p = premium(uid)
+            try:
+                main = psutil.Process(proc.pid)
+                used = sum(x.memory_info().rss for x in [main] + main.children(recursive=True)) / 1048576
+            except psutil.Error:
+                continue
             if used > (p['ram'] if p else FREE_RAM_MB):
                 _stop_script(key)
                 await notify(uid, f"⚠️ <b>{E(info['file_name'])}</b> was stopped: RAM limit exceeded.")
@@ -1493,7 +1497,8 @@ async def panel_action(request):
             (uid, datetime.now().isoformat(), 'Banned from web panel'))
         for r in _running_list():
             if r['owner'] == uid:
-                _stop_script(r['key'])        return web.json_response({'ok': True, 'msg': f'{uid} banned'})
+                _stop_script(r['key'])
+        return web.json_response({'ok': True, 'msg': f'{uid} banned'})
     if act == 'unban':
         banned_users.discard(uid)
         _db('DELETE FROM banned_users WHERE user_id = ?', (uid,))
